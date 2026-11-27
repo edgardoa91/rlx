@@ -497,3 +497,53 @@ fn relu_at_bf16_builds_its_zero_as_an_f32_literal_and_converts_it() {
         xla::PrimitiveType::Bf16 as i32
     );
 }
+
+#[test]
+fn broadcasts_list_one_dimension_per_operand_dimension() {
+    // Regression: an elementwise region's "scalar" input kept its declared
+    // rank (a `[1, 1]` bias), and the lowering broadcast it with an empty
+    // `broadcast_dimensions`, which the HLO verifier rejects
+    // (`operand_shape.dimensions().size() == broadcast->dimensions().size()`).
+    let mut g = Graph::new("region_scalar_bias");
+    let x = g.input("x", Shape::new(&[4, 2], DType::F32));
+    let w = g.param("w", Shape::new(&[2, 3], DType::F32));
+    let b = g.param("b", Shape::new(&[1, 3], DType::F32));
+    let out = Shape::new(&[4, 3], DType::F32);
+    let y = g.matmul(x, w, out.clone());
+    let z = g.binary(BinaryOp::Add, y, b, out.clone());
+    let b2 = g.param("b2", Shape::new(&[1, 1], DType::F32));
+    let t = g.binary(BinaryOp::Add, z, b2, out.clone());
+    let r = g.activation(Activation::Relu, t, out);
+    g.set_outputs(vec![r]);
+    let prepared = rlx_tpu::ir_passes::prepare_graph_for_hlo(g);
+    let nodes = prepared.nodes();
+    assert!(
+        nodes
+            .iter()
+            .any(|n| matches!(n.op, rlx_ir::Op::ElementwiseRegion { .. })),
+        "the add/relu chain is marked as an elementwise region"
+    );
+    let module = lower_to_proto(&prepared);
+    let c = entry(&module);
+    let mut broadcasts = 0;
+    for i in &c.instructions {
+        if i.opcode != "broadcast" {
+            continue;
+        }
+        broadcasts += 1;
+        let operand = c
+            .instructions
+            .iter()
+            .find(|p| p.id == i.operand_ids[0])
+            .expect("broadcast operand is in the computation");
+        let rank = operand.shape.as_ref().unwrap().dimensions.len();
+        assert_eq!(
+            i.dimensions.len(),
+            rank,
+            "{}: broadcast_dimensions vs operand {}",
+            i.name,
+            operand.name
+        );
+    }
+    assert!(broadcasts > 0, "the biases are broadcast");
+}

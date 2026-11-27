@@ -1353,7 +1353,22 @@ impl<'a> LowerCtx<'a> {
             let scalar = scalar_input_mask & (1u32 << i) != 0;
             let _ = input_modulus[i]; // tiling fully captured by broadcast_to_target
             let placed = if scalar {
-                self.entry.broadcast(id, &[], target)
+                // A "scalar" region input has one element but may still
+                // carry its declared rank (a `[1, 1]` bias). `broadcast_dimensions`
+                // has to list one entry per operand dimension, so reshape to
+                // a true scalar first; an empty list is only valid for rank 0.
+                let one_element = in_dims.is_empty() || in_dims.iter().all(|&d| d == 1);
+                if one_element {
+                    let scalar = if in_dims.is_empty() {
+                        id
+                    } else {
+                        self.entry.reshape(id, Shape::scalar(prim_of(in_dt)))
+                    };
+                    self.entry.broadcast(scalar, &[], target)
+                } else {
+                    // Not a single element after all: broadcast by shape.
+                    self.broadcast_to_target(id, &in_dims, target)
+                }
             } else {
                 self.broadcast_to_target(id, &in_dims, target)
             };
