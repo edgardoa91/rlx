@@ -1142,14 +1142,15 @@ impl<'a> LowerCtx<'a> {
                 let s = self.entry.unary("logistic", x, shape.clone());
                 self.entry.binary("multiply", x, s, shape)
             }
-            // relu(x) = max(x, 0).
+            // relu(x) = max(x, 0). The zero is built as an f32 literal and
+            // converted when the op runs at another element type: a literal
+            // tagged with that type but holding f32 payload is rejected by PJRT
+            // (`data<bfloat16>().size() * sizeof(bfloat16) == s.size()`).
             Activation::Relu => {
                 let zero = self.entry.constant(Literal {
-                    shape: Shape::scalar(elt),
-                    data: LiteralData::F32(vec![0.0]), // ignored for non-f32; see below
+                    shape: Shape::scalar(prim::F32),
+                    data: LiteralData::F32(vec![0.0]),
                 });
-                // For non-f32 element types, use a typed scalar zero
-                // by converting f32 0.0 through `convert`.
                 let zero = if elt == prim::F32 {
                     zero
                 } else {

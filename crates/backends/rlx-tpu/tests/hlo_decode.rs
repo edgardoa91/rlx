@@ -15,7 +15,7 @@
 //! that broke.
 
 use prost::Message;
-use rlx_ir::op::{BinaryOp, CmpOp, MaskKind, ReduceOp};
+use rlx_ir::op::{Activation, BinaryOp, CmpOp, MaskKind, ReduceOp};
 use rlx_ir::{DType, Graph, Shape};
 
 use rlx_tpu::xla;
@@ -403,5 +403,97 @@ fn output_tuple_root_lists_each_output() {
         root.operand_ids.len(),
         2,
         "tuple root must list one operand per declared output"
+    );
+}
+
+/// Element size and payload size in bytes of a constant's literal, for the
+/// element types these tests use. `None` means the type is not modelled here.
+fn literal_sizes(literal: &xla::LiteralProto) -> Option<(usize, usize)> {
+    let element = xla::PrimitiveType::try_from(literal.shape.as_ref()?.element_type).ok()?;
+    Some(match element {
+        xla::PrimitiveType::Pred => (1, literal.preds.len()),
+        xla::PrimitiveType::S32 => (4, literal.s32s.len() * 4),
+        xla::PrimitiveType::S64 => (8, literal.s64s.len() * 8),
+        xla::PrimitiveType::F16 => (2, literal.f16s.len()),
+        xla::PrimitiveType::F32 => (4, literal.f32s.len() * 4),
+        xla::PrimitiveType::F64 => (8, literal.f64s.len() * 8),
+        xla::PrimitiveType::Bf16 => (2, literal.bf16s.len()),
+        _ => return None,
+    })
+}
+
+/// PJRT rejects a constant whose payload is not exactly `elements × element
+/// size` bytes, so every literal must carry a payload typed like its shape.
+fn assert_constants_carry_a_typed_payload(c: &xla::HloComputationProto) {
+    for i in &c.instructions {
+        if i.opcode != "constant" {
+            continue;
+        }
+        let literal = i.literal.as_ref().expect("constant carries a literal");
+        let shape = literal.shape.as_ref().expect("literal carries a shape");
+        let (element_bytes, payload) = literal_sizes(literal).expect("modelled element type");
+        let elements = shape
+            .dimensions
+            .iter()
+            .map(|&d| d as u64)
+            .product::<u64>()
+            .max(1) as usize;
+        assert_eq!(
+            payload,
+            elements * element_bytes,
+            "constant {} is tagged {:?} with a {}-byte payload for {elements} elements",
+            i.name,
+            xla::PrimitiveType::try_from(shape.element_type),
+            payload
+        );
+    }
+}
+
+#[test]
+fn every_constant_literal_is_typed_like_its_shape() {
+    let mut g = Graph::new("constants");
+    let x = g.input("x", Shape::new(&[4], DType::F32));
+    let a = g.activation(Activation::Relu, x, Shape::new(&[4], DType::F32));
+    let b = g.activation(Activation::Sigmoid, a, Shape::new(&[4], DType::F32));
+    g.set_outputs(vec![b]);
+    assert_constants_carry_a_typed_payload(entry(&lower_to_proto(&g)));
+}
+
+#[test]
+fn relu_at_bf16_builds_its_zero_as_an_f32_literal_and_converts_it() {
+    // Regression: the zero used to be tagged with the op's element type while
+    // holding an f32 payload, and PJRT refused the whole module
+    // (`data<bfloat16>().size() * sizeof(bfloat16) == s.size()`).
+    let mut g = Graph::new("relu_bf16");
+    let s = Shape::new(&[4], DType::BF16);
+    let x = g.input("x", s.clone());
+    let y = g.activation(Activation::Relu, x, s);
+    g.set_outputs(vec![y]);
+    let m = lower_to_proto(&g);
+    let e = entry(&m);
+    assert_constants_carry_a_typed_payload(e);
+
+    let zero = e
+        .instructions
+        .iter()
+        .find(|i| i.opcode == "constant")
+        .expect("relu lowers through a zero constant");
+    let zero_type = zero
+        .literal
+        .as_ref()
+        .unwrap()
+        .shape
+        .as_ref()
+        .unwrap()
+        .element_type;
+    assert_eq!(zero_type, xla::PrimitiveType::F32 as i32);
+    let converted = e
+        .instructions
+        .iter()
+        .find(|i| i.opcode == "convert" && i.operand_ids.contains(&zero.id))
+        .expect("the zero is converted to the op's element type");
+    assert_eq!(
+        converted.shape.as_ref().unwrap().element_type,
+        xla::PrimitiveType::Bf16 as i32
     );
 }
