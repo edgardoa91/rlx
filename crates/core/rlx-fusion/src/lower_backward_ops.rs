@@ -13,14 +13,18 @@ use rlx_ir::infer::GraphExt;
 use rlx_ir::op::{Activation, CmpOp};
 use rlx_ir::*;
 
+/// `v` as a one-element constant of `dtype`. Backends read `Op::Constant`
+/// bytes at the tagged dtype's width, so the encoding has to follow the tag:
+/// an f32 payload under a bf16 tag is rejected by PJRT at compile time.
 fn scalar_const(g: &mut Graph, v: f32, dtype: DType) -> NodeId {
-    g.add_node(
-        Op::Constant {
-            data: v.to_le_bytes().to_vec(),
-        },
-        vec![],
-        Shape::new(&[1], dtype),
-    )
+    use half::{bf16, f16};
+    let data = match dtype {
+        DType::F64 => (v as f64).to_le_bytes().to_vec(),
+        DType::F16 => f16::from_f32(v).to_le_bytes().to_vec(),
+        DType::BF16 => bf16::from_f32(v).to_le_bytes().to_vec(),
+        _ => v.to_le_bytes().to_vec(),
+    };
+    g.add_node(Op::Constant { data }, vec![], Shape::new(&[1], dtype))
 }
 
 fn broadcast_like(g: &mut Graph, scalar: NodeId, like: NodeId) -> NodeId {

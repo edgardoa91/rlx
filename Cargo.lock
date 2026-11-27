@@ -5486,6 +5486,7 @@ dependencies = [
 name = "rlx-fusion"
 version = "0.2.20"
 dependencies = [
+ "half",
  "rlx-cpu",
  "rlx-ir",
  "rlx-opt",
