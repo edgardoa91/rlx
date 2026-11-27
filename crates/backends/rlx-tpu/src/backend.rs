@@ -483,7 +483,9 @@ impl Drop for TpuExecutable {
                         executable: *executable,
                     };
                     let err = unsafe { (ctx.runtime.fns.loaded_executable_destroy)(&mut args) };
-                    let _ = unsafe { error_to_string(&ctx.runtime.fns, err) };
+                    if !err.is_null() {
+                        let _ = unsafe { error_to_string(&ctx.runtime.fns, err) };
+                    }
                     *executable = std::ptr::null_mut();
                 }
             }
