@@ -170,6 +170,11 @@ rlx = { version = "0.2", features = ["tpu"] }
 `libpjrt_c_cpu.so`) is on `LIBTPU_PATH` *and* `Plugin_Initialize` +
 `Client_Create` succeed.
 
+To choose the plugin without an environment variable, call
+`rlx_tpu::set_plugin_path(path)` before the first TPU use. The pinned file
+replaces the `LIBTPU_PATH` search: if it cannot be loaded there is no TPU for
+the process, and a later call returns the path in effect.
+
 ## Testing
 
 Four test harnesses, in increasing order of weight:
