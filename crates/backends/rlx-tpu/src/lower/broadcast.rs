@@ -141,9 +141,22 @@ impl<'a> LowerCtx<'a> {
         if x_dims.len() < target_dims.len() {
             // Pad to right (broadcast adds leading dims).
             let target_rank = target_dims.len();
-            let broadcast_dims: Vec<i64> = (target_rank - x_dims.len()..target_rank)
-                .map(|i| i as i64)
-                .collect();
+            // x's dims sit at the trailing positions of target.
+            let mapped: Vec<usize> = (target_rank - x_dims.len()..target_rank).collect();
+            let broadcast_dims: Vec<i64> = mapped.iter().map(|&i| i as i64).collect();
+            if x_dims.contains(&1) {
+                // A size-1 operand dimension cannot be expanded through
+                // `broadcast_dimensions`: the verifier wants each mapped pair
+                // to have equal sizes. Drop those axes with a reshape (down to
+                // a scalar) and map only the dimensions that keep their size.
+                let kept: Vec<usize> = (0..x_dims.len()).filter(|&i| x_dims[i] != 1).collect();
+                let kept_dims: Vec<i64> = kept.iter().map(|&i| x_dims[i]).collect();
+                let small = self
+                    .entry
+                    .reshape(x, Shape::array(target.element_type, &kept_dims));
+                let kept_dims_mapped: Vec<i64> = kept.iter().map(|&i| mapped[i] as i64).collect();
+                return self.entry.broadcast(small, &kept_dims_mapped, target);
+            }
             // The intermediate shape is x's dims placed at trailing
             // positions of target, with leading dims taken from
             // target. HLO infers the result shape from `target`.

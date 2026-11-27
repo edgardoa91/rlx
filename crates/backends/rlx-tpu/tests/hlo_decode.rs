@@ -547,3 +547,77 @@ fn broadcasts_list_one_dimension_per_operand_dimension() {
     }
     assert!(broadcasts > 0, "the biases are broadcast");
 }
+
+#[test]
+fn broadcasts_never_expand_a_size_one_operand_dimension() {
+    // Regression: a rank-1 `[1]` operand expanded to `[4, 3]` was emitted as
+    // `broadcast(x, dimensions={1})`, relying on the size-1 axis growing.
+    // The HLO verifier requires equal sizes for every mapped pair:
+    // `broadcast->shape().dimensions(output_dimension) ==
+    //  operand_shape.dimensions(operand_dimension)`.
+    let f = DType::F32;
+    let mut g = Graph::new("expand_one");
+    let x = g.input("x", Shape::new(&[4, 3], f));
+    let one = g.add_node(
+        rlx_ir::Op::Constant {
+            data: 0f32.to_le_bytes().to_vec(),
+        },
+        vec![],
+        Shape::new(&[1], f),
+    );
+    let flat = g.add_node(
+        rlx_ir::Op::Expand {
+            target_shape: vec![4, 3],
+        },
+        vec![one],
+        Shape::new(&[4, 3], f),
+    );
+    let row = g.add_node(
+        rlx_ir::Op::Constant {
+            data: [0f32; 3].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        },
+        vec![],
+        Shape::new(&[3], f),
+    );
+    let bias = g.add_node(
+        rlx_ir::Op::Expand {
+            target_shape: vec![4, 3],
+        },
+        vec![row],
+        Shape::new(&[4, 3], f),
+    );
+    let a = g.binary(BinaryOp::Add, x, flat, Shape::new(&[4, 3], f));
+    let b = g.binary(BinaryOp::Add, a, bias, Shape::new(&[4, 3], f));
+    g.set_outputs(vec![b]);
+    let module = lower_to_proto(&g);
+    let c = entry(&module);
+    let out_dims = [4i64, 3];
+    let mut checked = 0;
+    for i in &c.instructions {
+        if i.opcode != "broadcast" {
+            continue;
+        }
+        let operand = c
+            .instructions
+            .iter()
+            .find(|p| p.id == i.operand_ids[0])
+            .expect("broadcast operand is in the computation");
+        let operand_dims = &operand.shape.as_ref().unwrap().dimensions;
+        assert_eq!(
+            i.dimensions.len(),
+            operand_dims.len(),
+            "{} vs operand {}",
+            i.name,
+            operand.name
+        );
+        for (operand_dim, output_dim) in operand_dims.iter().zip(&i.dimensions) {
+            assert_eq!(
+                *operand_dim, out_dims[*output_dim as usize],
+                "{}: operand {} maps a size-1 axis onto a larger one",
+                i.name, operand.name
+            );
+        }
+        checked += 1;
+    }
+    assert_eq!(checked, 2, "both expanded constants are broadcast");
+}
