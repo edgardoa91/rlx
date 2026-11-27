@@ -41,7 +41,7 @@
 
 use libloading::Library;
 use std::ffi::c_void;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 // ── Opaque handle types ──────────────────────────────────────────
@@ -548,7 +548,7 @@ pub const PJRT_API_MAJOR: i32 = 0;
 // ── Loader ──────────────────────────────────────────────────────
 //
 // libtpu.so search order (matches what JAX does):
-//   0. a path pinned with [`set_plugin_path`] (explicit, without an env var)
+//   0. a path pinned with [`set_plugin_path`] replaces this list entirely
 //   1. $LIBTPU_PATH (explicit override; may also point at a
 //      libpjrt_c_cpu.so for off-TPU validation)
 //   2. dlopen("libtpu.so")            — Linux system loader path
@@ -571,10 +571,11 @@ const LIBTPU_NAMES: &[&str] = &[
 /// default library names.
 static PLUGIN_PATH: OnceLock<PathBuf> = OnceLock::new();
 
-/// Pin the PJRT plugin for this process, ahead of `LIBTPU_PATH` and the default
-/// library names in [`TpuRuntime::try_load`]. Call it before the first TPU use:
-/// once the process has settled on a plugin the choice stands, and a later call
-/// returns the path that is in effect.
+/// Pin the PJRT plugin for this process. Call it before the first TPU use:
+/// [`TpuRuntime::try_load`] then loads that file and nothing else, in place of
+/// `LIBTPU_PATH` and the default library names. Once the process has settled
+/// on a plugin the choice stands, and a later call returns the path that is
+/// in effect.
 pub fn set_plugin_path(path: impl Into<PathBuf>) -> Result<(), PathBuf> {
     let path = path.into();
     // `OnceLock::set` hands back the value that lost, not the one that is
@@ -643,65 +644,67 @@ impl TpuRuntime {
     /// Try to load `libtpu.so` and resolve the PJRT vtable. Returns
     /// `None` if the loader can't find a compatible plugin.
     pub fn try_load() -> Option<Self> {
-        let env_path = std::env::var_os("LIBTPU_PATH").map(PathBuf::from);
-        let candidates: Vec<PathBuf> = PLUGIN_PATH
-            .get()
-            .cloned()
-            .into_iter()
-            .chain(env_path)
-            .chain(LIBTPU_NAMES.iter().map(PathBuf::from))
-            .collect();
-
-        for name in candidates {
-            // SAFETY: dlopen of a system library by name. libloading
-            // wraps it; no constructors run on load (libtpu's init
-            // is lazy via Plugin_Initialize).
-            let lib = match unsafe { Library::new(&name) } {
-                Ok(l) => l,
-                Err(_) => continue,
-            };
-
-            let get_api: libloading::Symbol<GetPjrtApiFn> =
-                match unsafe { lib.get(b"GetPjrtApi\0") } {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
-
-            // SAFETY: GetPjrtApi is documented as a pure
-            // process-global accessor; no preconditions.
-            let api = unsafe { get_api() };
-            if api.is_null() {
-                continue;
-            }
-
-            // Every field up to PJRT_Buffer_OpaqueDeviceMemoryDataPointer is read
-            // below. A plugin built against an older header ends its table
-            // earlier: skip it instead of reading past the end. The major
-            // version rules out a different ABI generation.
-            let header = unsafe { &*api };
-            if header.struct_size < std::mem::size_of::<PjrtApi>()
-                || header.pjrt_api_version.struct_size < std::mem::size_of::<PjrtApiVersion>()
-                || header.pjrt_api_version.major_version != PJRT_API_MAJOR
-            {
-                continue;
-            }
-            // `get_api` is a `libloading::Symbol` borrow against `lib`;
-            // we no longer need it, but the borrow lifetime ends at
-            // end-of-scope automatically, so just shadowing is enough
-            // to release it before we move `lib` into the struct below.
-            let _ = get_api;
-
-            // SAFETY: We just verified `api` is non-null; the
-            // function pointer fields are filled by the plugin and
-            // stable for the lifetime of the loaded library.
-            let fns = unsafe { resolve_fns(api) };
-            return Some(TpuRuntime {
-                _lib: lib,
-                api,
-                fns,
-            });
+        // A pinned plugin is authoritative: when it cannot be loaded the
+        // process has no TPU, rather than a different file nobody asked for.
+        if let Some(pinned) = PLUGIN_PATH.get() {
+            return Self::load(pinned);
         }
-        None
+        let env_path = std::env::var_os("LIBTPU_PATH").map(PathBuf::from);
+        env_path
+            .into_iter()
+            .chain(LIBTPU_NAMES.iter().map(PathBuf::from))
+            .find_map(|name| Self::load(&name))
+    }
+
+    /// Load one candidate plugin and resolve the PJRT vtable. Returns `None`
+    /// if the file is not a compatible PJRT plugin.
+    fn load(name: &Path) -> Option<Self> {
+        // SAFETY: dlopen of a system library by name. libloading
+        // wraps it; no constructors run on load (libtpu's init
+        // is lazy via Plugin_Initialize).
+        let lib = match unsafe { Library::new(name) } {
+            Ok(l) => l,
+            Err(_) => return None,
+        };
+
+        let get_api: libloading::Symbol<GetPjrtApiFn> = match unsafe { lib.get(b"GetPjrtApi\0") } {
+            Ok(s) => s,
+            Err(_) => return None,
+        };
+
+        // SAFETY: GetPjrtApi is documented as a pure
+        // process-global accessor; no preconditions.
+        let api = unsafe { get_api() };
+        if api.is_null() {
+            return None;
+        }
+
+        // Every field up to PJRT_Buffer_OpaqueDeviceMemoryDataPointer is read
+        // below. A plugin built against an older header ends its table
+        // earlier: skip it instead of reading past the end. The major
+        // version rules out a different ABI generation.
+        let header = unsafe { &*api };
+        if header.struct_size < std::mem::size_of::<PjrtApi>()
+            || header.pjrt_api_version.struct_size < std::mem::size_of::<PjrtApiVersion>()
+            || header.pjrt_api_version.major_version != PJRT_API_MAJOR
+        {
+            return None;
+        }
+        // `get_api` is a `libloading::Symbol` borrow against `lib`;
+        // we no longer need it, but the borrow lifetime ends at
+        // end-of-scope automatically, so just shadowing is enough
+        // to release it before we move `lib` into the struct below.
+        let _ = get_api;
+
+        // SAFETY: We just verified `api` is non-null; the
+        // function pointer fields are filled by the plugin and
+        // stable for the lifetime of the loaded library.
+        let fns = unsafe { resolve_fns(api) };
+        Some(TpuRuntime {
+            _lib: lib,
+            api,
+            fns,
+        })
     }
 }
 
