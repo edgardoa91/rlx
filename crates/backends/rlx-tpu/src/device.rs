@@ -46,18 +46,25 @@ pub struct TpuContext {
 unsafe impl Send for TpuContext {}
 unsafe impl Sync for TpuContext {}
 
+static CONTEXT: OnceLock<Option<TpuContext>> = OnceLock::new();
+
+/// True once [`tpu_context`] has loaded, or failed to load, a plugin.
+pub(crate) fn loaded() -> bool {
+    CONTEXT.get().is_some()
+}
+
 /// Process-global TPU context. Returns `None` on hosts without a
 /// libtpu install.
 ///
 /// First call probes; subsequent calls hit the OnceLock cache.
 pub fn tpu_context() -> Option<&'static TpuContext> {
-    static CTX: OnceLock<Option<TpuContext>> = OnceLock::new();
-    CTX.get_or_init(|| {
-        let runtime = TpuRuntime::try_load()?;
-        let client = init_client(&runtime);
-        Some(TpuContext { runtime, client })
-    })
-    .as_ref()
+    CONTEXT
+        .get_or_init(|| {
+            let runtime = TpuRuntime::try_load()?;
+            let client = init_client(&runtime);
+            Some(TpuContext { runtime, client })
+        })
+        .as_ref()
 }
 
 /// Run `Plugin_Initialize` then `Client_Create`. Panics with the PJRT

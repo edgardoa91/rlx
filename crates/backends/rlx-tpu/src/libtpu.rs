@@ -41,6 +41,8 @@
 
 use libloading::Library;
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 // ── Opaque handle types ──────────────────────────────────────────
 //
@@ -540,9 +542,13 @@ pub struct PjrtApi {
 /// entry point. Resolved by name once at process start.
 pub type GetPjrtApiFn = unsafe extern "C" fn() -> *const PjrtApi;
 
+/// Major version of `xla/pjrt/c/pjrt_c_api.h` this mirror was copied from.
+pub const PJRT_API_MAJOR: i32 = 0;
+
 // ── Loader ──────────────────────────────────────────────────────
 //
 // libtpu.so search order (matches what JAX does):
+//   0. a path pinned with [`set_plugin_path`] (explicit, without an env var)
 //   1. $LIBTPU_PATH (explicit override; may also point at a
 //      libpjrt_c_cpu.so for off-TPU validation)
 //   2. dlopen("libtpu.so")            — Linux system loader path
@@ -560,6 +566,27 @@ const LIBTPU_NAMES: &[&str] = &[
     // validation in Docker / CI.
     "libtpu.dylib",
 ];
+
+/// Plugin path pinned by [`set_plugin_path`]; tried before `LIBTPU_PATH` and the
+/// default library names.
+static PLUGIN_PATH: OnceLock<PathBuf> = OnceLock::new();
+
+/// Pin the PJRT plugin for this process, ahead of `LIBTPU_PATH` and the default
+/// library names in [`TpuRuntime::try_load`]. Call it before the first TPU use:
+/// once the process has settled on a plugin the choice stands, and a later call
+/// returns the path that is in effect.
+pub fn set_plugin_path(path: impl Into<PathBuf>) -> Result<(), PathBuf> {
+    let path = path.into();
+    // `OnceLock::set` hands back the value that lost, not the one that is
+    // stored, so read the winner from the cell.
+    if PLUGIN_PATH.set(path.clone()).is_err() {
+        return Err(PLUGIN_PATH.get().cloned().unwrap_or(path));
+    }
+    if crate::device::loaded() {
+        return Err(path);
+    }
+    Ok(())
+}
 
 /// Loaded-and-resolved libtpu vtable. Held by [`crate::device::TpuContext`].
 pub struct TpuRuntime {
@@ -616,10 +643,13 @@ impl TpuRuntime {
     /// Try to load `libtpu.so` and resolve the PJRT vtable. Returns
     /// `None` if the loader can't find a compatible plugin.
     pub fn try_load() -> Option<Self> {
-        let env_path = std::env::var("LIBTPU_PATH").ok();
-        let candidates: Vec<String> = env_path
+        let env_path = std::env::var_os("LIBTPU_PATH").map(PathBuf::from);
+        let candidates: Vec<PathBuf> = PLUGIN_PATH
+            .get()
+            .cloned()
             .into_iter()
-            .chain(LIBTPU_NAMES.iter().map(|s| s.to_string()))
+            .chain(env_path)
+            .chain(LIBTPU_NAMES.iter().map(PathBuf::from))
             .collect();
 
         for name in candidates {
@@ -641,6 +671,18 @@ impl TpuRuntime {
             // process-global accessor; no preconditions.
             let api = unsafe { get_api() };
             if api.is_null() {
+                continue;
+            }
+
+            // Every field up to PJRT_Buffer_OpaqueDeviceMemoryDataPointer is read
+            // below. A plugin built against an older header ends its table
+            // earlier: skip it instead of reading past the end. The major
+            // version rules out a different ABI generation.
+            let header = unsafe { &*api };
+            if header.struct_size < std::mem::size_of::<PjrtApi>()
+                || header.pjrt_api_version.struct_size < std::mem::size_of::<PjrtApiVersion>()
+                || header.pjrt_api_version.major_version != PJRT_API_MAJOR
+            {
                 continue;
             }
             // `get_api` is a `libloading::Symbol` borrow against `lib`;
